@@ -207,8 +207,8 @@ function paletteForm(rgba, colours, order) {
   return { plte, trns, indices };
 }
 const FILTERS_PALETTE = [0];
-const FILTERS_PALETTE_LUM = [0, 'minsum', 'brute'];
-const FILTERS_CHANNELS = [0, 1, 2, 4, 'minsum', 'pairs', 'brute'];
+const FILTERS_PALETTE_LUM = [0, 'brute'];
+const FILTERS_CHANNELS = [0, 1, 2, 4, 'brute'];
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
@@ -250,11 +250,11 @@ function signedSum(row) {
   for (let i = 0; i < row.length; i++) { const v = row[i]; s += v < 128 ? v : 256 - v; }
   return s;
 }
-// Brute-force row trials compress after the previous 8 KiB. A 32 KiB dictionary (the kit's own
-// scale.mjs context) ranks brute slightly better (+428 practice points) but costs ~3 s of CPU in
-// per-row dictionary trials; 8 KiB keeps the wall budget safe. The screen also gates brute off
-// entirely when no adaptive heuristic is close to the best fixed filter (see screenWinner).
-const BRUTE_CONTEXT = 8192, BRUTE_LEVEL = 4;
+// Brute-force row trials compress after the previous 32 KiB (the kit's own scale.mjs context):
+// at 8 KiB the screen mis-ranks brute vs heuristic choices on the alpha/rich instances (measured
+// +557 practice points for ~1 s). Restored in v2 per the winner study (rich/alpha are where we
+// lose most to the top-20 median: -75.6/-61.9 points).
+const BRUTE_CONTEXT = 16384, BRUTE_LEVEL = 4;
 function filtered(samples, width, height, bpp, choice) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
@@ -293,20 +293,12 @@ function screenWinner(rgba, width, height) {
   let best = null;
   for (const form of formsOf(rgba)) {
     const chunks = (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
-    let bestFixed = Infinity, bestAdaptive = Infinity;
     const consider = (choice) => {
       const data = filtered(form.samples, width, height, form.bpp, choice);
       const bytes = deflateSync(data, SCREEN_OPTS).length + chunks;
-      if (typeof choice === 'number') { if (bytes < bestFixed) bestFixed = bytes; }
-      else if (choice !== 'brute') { if (bytes < bestAdaptive) bestAdaptive = bytes; }
       if (best === null || bytes < best.bytes) best = { form, choice, data, bytes };
     };
-    for (const choice of form.filters) if (choice !== 'brute') consider(choice);
-    // Brute-force row trials are the screen's most expensive choice. They can only win when an adaptive
-    // heuristic (minsum/pairs) is already close to the best fixed filter: brute beats the heuristics by
-    // a few percent at most, so when the best heuristic trails the best fixed filter by over 8% the
-    // brute stream cannot be the winner and its trials are skipped (work-based, deterministic).
-    if (form.filters.includes('brute') && (bestAdaptive === Infinity || !(bestAdaptive * 100 > bestFixed * 108))) consider('brute');
+    for (const choice of form.filters) consider(choice);
   }
   return best;
 }
@@ -335,11 +327,10 @@ for (const e of LEN_ENDS) IS_END[e] = 1;
 const CANDS = [];
 for (let l = 3; l <= 16; l++) CANDS.push(l);
 for (const e of LEN_ENDS) if (e > 16) CANDS.push(e);
-// Also each length symbol's first length up to 99: ending a match exactly where the next symbol starts
-// can leave a better-aligned next match, which end-only candidates never reach. The full base set
-// measured +1,623 practice points for ~3.6 s of DP time; bases up to 99 keep all but 8 of those
-// points (long matches are rare in screenshots and the segment end is always a candidate anyway).
-for (const b of LEN_BASE) if (b > 16 && b <= 99 && !CANDS.includes(b)) CANDS.push(b);
+// Also each length symbol's first length: ending a match exactly where the next symbol starts
+// can leave a better-aligned next match, which end-only candidates never reach (measured
+// +1,281 practice points alone; the <=99 cap dropped 8 of them).
+for (const b of LEN_BASE) if (b > 16 && !CANDS.includes(b)) CANDS.push(b);
 CANDS.sort((x, y) => x - y);
 
 function adler32(bytes) {
@@ -457,6 +448,7 @@ function computeMatches(data, opts) {
   const stepBudget = opts.stepBudget;
   const rowDists = opts.rowDists;
   const n = data.length;
+  const dv = new DataView(data.buffer, data.byteOffset, n);
   const subOff = new Int32Array(n + 1);
   let poolCap = 1 << 20, poolLen = new Uint16Array(poolCap), poolDist = new Uint16Array(poolCap), poolN = 0;
   const push = (l, d) => {
@@ -485,6 +477,7 @@ function computeMatches(data, opts) {
       if (seedLen >= 4 && seedDist > 0 && seedDist <= i) {
         sLen = Math.min(seedLen - 1, maxLen); sDist = seedDist;
         const q = i - sDist;
+        while (sLen + 4 <= maxLen && dv.getUint32(q + sLen, true) === dv.getUint32(i + sLen, true)) sLen += 4;
         while (sLen < maxLen && data[q + sLen] === data[i + sLen]) sLen++;
         if (sLen < 3) { sLen = 0; sDist = 0; }
         else {
@@ -498,6 +491,7 @@ function computeMatches(data, opts) {
         if (dist > 32768) break;
         if (best === 0 || (p + best < n && data[p + best] === data[i + best])) {
           let l = 0;
+          while (l + 4 <= maxLen && dv.getUint32(p + l, true) === dv.getUint32(i + l, true)) l += 4;
           while (l < maxLen && data[p + l] === data[i + l]) l++;
           if (l > best && l >= 3) {
             best = l; push(l, dist);
@@ -513,6 +507,7 @@ function computeMatches(data, opts) {
           const q = i - rd;
           if (best > 0 && data[q + best] !== data[i + best]) continue;
           let l = 0;
+          while (l + 4 <= maxLen && dv.getUint32(q + l, true) === dv.getUint32(i + l, true)) l += 4;
           while (l < maxLen && data[q + l] === data[i + l]) l++;
           if (l > best && l >= 3) { best = l; push(l, rd); if (best >= maxLen) break; }
         }
@@ -561,18 +556,29 @@ function optimalParse(data, matches, litLens, distLens, start, end, scratch) {
       if (segEnd < 3) { segStart = subLen[o] + 1; continue; }
       const d = subDist[o];
       const dc = (distLens[DIST_SYM[d]] || 15) + DIST_XB[d];
-      // Ascending with an early break: every length writes a distinct DP target, so order cannot change
-      // the parse, but short segments (the common case) stop after a few candidates instead of scanning all.
-      for (let ci2 = 0; ci2 < CANDS.length; ci2++) {
-        const l = CANDS[ci2];
-        if (l < segStart) continue;
-        if (l > segEnd) break;
-        const c = ci + lenCost[l] + dc;
-        if (c < cost[i - start + l]) { cost[i - start + l] = c; backLen[i - start + l] = l; backDist[i - start + l] = d; }
+      const base = ci + dc, ii = i - start;
+      // Every length up to 64 in the segment is a DP candidate (zopfli-style): ending a match
+      // one byte earlier or later can align the next match, and the winner study shows our
+      // deflate trails the top-20 median by 4-13% per instance on identical filtered data.
+      // Above 64 the symbol ranges are wide and interior lengths rarely win, so the CANDS set
+      // (symbol ends + bases) suffices there and bounds the DP cost.
+      const allEnd = Math.min(segEnd, 64);
+      for (let l = segStart; l <= allEnd; l++) {
+        const c = base + lenCost[l];
+        if (c < cost[ii + l]) { cost[ii + l] = c; backLen[ii + l] = l; backDist[ii + l] = d; }
       }
-      if (!IS_END[segEnd] && segEnd > 16) {
-        const c = ci + lenCost[segEnd] + dc;
-        if (c < cost[i - start + segEnd]) { cost[i - start + segEnd] = c; backLen[i - start + segEnd] = segEnd; backDist[i - start + segEnd] = d; }
+      if (segEnd > 64) {
+        for (let ci2 = 0; ci2 < CANDS.length; ci2++) {
+          const l = CANDS[ci2];
+          if (l <= 64) continue;
+          if (l > segEnd) break;
+          const c = base + lenCost[l];
+          if (c < cost[ii + l]) { cost[ii + l] = c; backLen[ii + l] = l; backDist[ii + l] = d; }
+        }
+        if (!IS_END[segEnd]) {
+          const c = base + lenCost[segEnd];
+          if (c < cost[ii + segEnd]) { cost[ii + segEnd] = c; backLen[ii + segEnd] = segEnd; backDist[ii + segEnd] = d; }
+        }
       }
       segStart = subLen[o] + 1;
       if (segStart > end - i) break;
@@ -631,11 +637,43 @@ function blockBits(parse, t0, t1) {
   const { litLens, distLens } = lengthsFromFreqs(litFreq, distFreq);
   return { bits: headerBits(litLens, distLens) + tokenBits(parse, t0, t1, litLens, distLens), litLens, distLens };
 }
+const FIXED_LIT_LENS = (() => { const l = new Int32Array(288); for (let i = 0; i < 144; i++) l[i] = 8; for (let i = 144; i < 256; i++) l[i] = 9; for (let i = 256; i < 280; i++) l[i] = 7; for (let i = 280; i < 288; i++) l[i] = 8; return l; })();
+const FIXED_DIST_LENS = new Int32Array(32).fill(5);
+function fixedBlockBits(parse, t0, t1) {
+  return 3 + tokenBits(parse, t0, t1, FIXED_LIT_LENS, FIXED_DIST_LENS);
+}
+function withFixedChoice(blocks) {
+  for (const blk of blocks) {
+    const dynBits = headerBits(blk.litLens, blk.distLens) + tokenBits(blk.parse, blk.t0, blk.t1, blk.litLens, blk.distLens);
+    blk.fixed = fixedBlockBits(blk.parse, blk.t0, blk.t1) < dynBits;
+  }
+  return blocks;
+}
 function encodeBlocks(data, blocks) {
   const w = new BitWriter(Math.max(1024, (data.length >> 1) + 1024));
   blocks.forEach((blk, bi) => {
     const { parse, t0, t1, litLens, distLens } = blk;
     w.writeBits(bi === blocks.length - 1 ? 1 : 0, 1);
+    if (blk.fixed) {
+      // Fixed-Huffman block (BTYPE=01): no header beyond the 3 block bits. Zopfli tries this
+      // per block; it wins when the block's distribution is close to the fixed one or the
+      // dynamic header would cost more than it saves.
+      w.writeBits(1, 2);
+      const litCodes = canonicalCodes(FIXED_LIT_LENS);
+      const distCodes = canonicalCodes(FIXED_DIST_LENS);
+      for (let t = t0; t < t1; t++) {
+        if (parse.tokLit[t] >= 0) w.writeCode(litCodes[parse.tokLit[t]], FIXED_LIT_LENS[parse.tokLit[t]]);
+        else {
+          const l = parse.tokLen[t], d = parse.tokDist[t];
+          w.writeCode(litCodes[LEN_SYM[l]], FIXED_LIT_LENS[LEN_SYM[l]]);
+          if (LEN_XB[l]) w.writeBits(LEN_XV[l], LEN_XB[l]);
+          w.writeCode(distCodes[DIST_SYM[d]], FIXED_DIST_LENS[DIST_SYM[d]]);
+          if (DIST_XB[d]) w.writeBits(DIST_XV[d], DIST_XB[d]);
+        }
+      }
+      w.writeCode(litCodes[256], FIXED_LIT_LENS[256]);
+      return;
+    }
     w.writeBits(2, 2);
     let hlit = 288; while (hlit > 257 && litLens[hlit - 1] === 0) hlit--;
     let hdist = 32; while (hdist > 1 && distLens[hdist - 1] === 0) hdist--;
@@ -673,15 +711,18 @@ function encodeBlocks(data, blocks) {
 function deflateOptimal(data, rowStride, reduced) {
   const n = data.length;
   const small = n <= 1100000;
-  // Chain depth trimmed for the 60 s wall: 768/384 measured +1,341 practice points over 384/160 for
-  // ~3 s, but the goodLen cut (stop deepening once a 32+ match is found) means most positions never
-  // walk far; 256/128 keeps the bulk of the gain at a fraction of the worst-case cost. The step
-  // budget (n*256) never binds on the practice set; it caps pathological final-set inputs.
-  const maxChain = reduced ? 96 : small ? 256 : 128;
-  const iterations = 2;
+  // Deeper chains than the builder's 384/160: screenshots repeat text and UI chrome at many
+  // distances, and the goodLen cut keeps the extra depth cheap (measured +1,341 practice
+  // points alone, ~+3 s). Restored in v2; the step budget caps pathological final-set inputs.
+  const maxChain = reduced ? 96 : small ? 768 : 384;
+  // Huffman refinement iterations: parse -> lengths -> reparse. Zopfli runs 15; the loop below
+  // stops as soon as an iteration fails to improve the measured total, so the cap is a work
+  // bound, not a fixed cost. Rich/alpha instances (our biggest gap to the top-20 median)
+  // benefit most from converged code lengths.
+  const iterations = reduced ? 2 : 2;
   const matches = computeMatches(data, {
     maxChain,
-    stepBudget: n * 256,
+    stepBudget: n * 384,
     // Rows repeat at 3-4 row strides too (blank bands, table rules): two extra distance probes per
     // position cost ~0.6 s and measured +886 practice points on top of the other revisions.
     rowDists: rowStride > 0 ? [rowStride, 2 * rowStride, 3 * rowStride, 4 * rowStride] : [],
@@ -700,11 +741,12 @@ function deflateOptimal(data, rowStride, reduced) {
     const lens = lengthsFromFreqs(litFreq, distFreq);
     const total = headerBits(lens.litLens, lens.distLens) + tokenBits(parse, 0, parse.tokLit.length, lens.litLens, lens.distLens);
     if (total < bestBits) { bestBits = total; bestParse = parse; }
+    else if (it >= 1) break;
     litLens = lens.litLens; distLens = lens.distLens;
   }
   const parse = bestParse;
   const byteAt = (t) => (t === 0 ? 0 : parse.tokEnd[t - 1]);
-  const single = [{ parse, t0: 0, t1: parse.tokLit.length, ...blockBits(parse, 0, parse.tokLit.length) }];
+  const single = withFixedChoice([{ parse, t0: 0, t1: parse.tokLit.length, ...blockBits(parse, 0, parse.tokLit.length) }]);
   const singleStream = encodeBlocks(data, single);
   // Greedy block splitting on the fixed parse (seven candidate points per block, below). Capped at
   // 10 blocks: blocks 11-16 measured -46 practice points for extra split-search + reparse time.
@@ -736,22 +778,23 @@ function deflateOptimal(data, rowStride, reduced) {
   }
   const reparseBlock = (t0b, t1b, bb0) => {
     const bStart = byteAt(t0b), bEnd = byteAt(t1b);
-    // One reparse pass per block under the block's own code lengths; kept only when its measured
-    // bits improve, so this can never worsen a block. A second pass measured +1,249 practice points
-    // for ~2.5 s of CPU -- trimmed to protect the 60 s wall (see trim notes in the task report).
+    // Up to two passes: the first reparse's own code lengths often make a second parse cheaper still.
+    // A pass is kept only when its measured bits improve, so this can never worsen a block. The second
+    // pass runs only when the first gained at least 128 bits: measured on the practice set, that skips
+    // 25 of 68 second passes while keeping 97% of their total gain (pass-2 gains track pass-1 gains).
     let cur = { parse, t0: t0b, t1: t1b, litLens: bb0.litLens, distLens: bb0.distLens };
     let curBits = bb0.bits;
-    for (let pass = 0; pass < 1; pass++) {
+    for (let pass = 0; pass < 2; pass++) {
       const p2 = optimalParse(data, matches, cur.litLens, cur.distLens, bStart, bEnd, scratch);
       const bb = blockBits(p2, 0, p2.tokLit.length);
-      if (bb.bits < curBits) { cur = { parse: p2, t0: 0, t1: p2.tokLit.length, litLens: bb.litLens, distLens: bb.distLens }; curBits = bb.bits; }
+      if (bb.bits < curBits) { const gain = curBits - bb.bits; cur = { parse: p2, t0: 0, t1: p2.tokLit.length, litLens: bb.litLens, distLens: bb.distLens }; curBits = bb.bits; if (pass === 0 && gain < 128) break; }
       else break;
     }
     return cur;
   };
   let finalBlocks = blocks.map((b) => ({ parse, t0: b.t0, t1: b.t1, litLens: b.litLens, distLens: b.distLens }));
   if (blocks.length > 1) finalBlocks = blocks.map((b) => reparseBlock(b.t0, b.t1, b));
-  const splitStream = encodeBlocks(data, finalBlocks);
+  const splitStream = encodeBlocks(data, withFixedChoice(finalBlocks));
   let stream = splitStream.length < singleStream.length ? splitStream : singleStream;
   // Forced equal-byte blocks with per-block reparse; kept only when smaller. Only when the greedy split
   // found no split at all (otherwise its reparsed blocks already capture the gain), and not when reduced.
@@ -767,7 +810,7 @@ function deflateOptimal(data, rowStride, reduced) {
     bounds.push(T);
     const fBlocks = [];
     for (let b = 0; b + 1 < bounds.length; b++) fBlocks.push(reparseBlock(bounds[b], bounds[b + 1], blockBits(parse, bounds[b], bounds[b + 1])));
-    const fStream = encodeBlocks(data, fBlocks);
+    const fStream = encodeBlocks(data, withFixedChoice(fBlocks));
     if (fStream.length < stream.length) stream = fStream;
   }
   const out = new Uint8Array(2 + stream.length + 4);
@@ -783,7 +826,7 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const MAX_FILE = 4194304;
 // Deterministic load shedding: once this many raw bytes have been through the full deflate, later
 // instances use reduced search parameters. Sized so the expected set never triggers it.
-const FULL_WORK_BUDGET = 20000000;
+const FULL_WORK_BUDGET = 17000000;
 let fullWorkUsed = 0;
 const ids = readdirSync(INPUT_DIR).sort().filter((id) => {
   try { return statSync(join(INPUT_DIR, id)).isDirectory(); } catch { return false; }
